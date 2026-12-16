@@ -942,6 +942,11 @@ export interface ProviderAdapterSessionRuntime {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly title: string;
   }) => Effect.Effect<void, ProviderAdapterError>;
+  /** Acknowledge only the viewed turn, and only if no newer result would be cleared. */
+  readonly markThreadRead?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly providerTurn: OrchestrationV2ProviderTurn;
+  }) => Effect.Effect<void>;
   readonly stopTask?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly taskId: string;

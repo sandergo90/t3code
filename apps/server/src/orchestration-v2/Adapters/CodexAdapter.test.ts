@@ -742,6 +742,67 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
 });
 
 describe("CodexAdapter session lifecycle & initialize", () => {
+  it.effect("sends a read receipt only while the viewed turn is still the latest", () =>
+    Effect.gen(function* () {
+      // Receipt and notLoaded turn recorded from Codex 0.177.4 after two unread results.
+      const readState = {
+        firstUnread: { type: "turn", turnId: "01a27e1e-4ff7-7852-ac1e-9b804b2c4324" },
+        revision: "b08fcd2b-d455-4ac7-bad0-8870c6d73610",
+      };
+      const viewed = "01a27e1e-5001-72c0-9246-9b4375c94a88";
+      let latest = viewed;
+      let conflict = false;
+      const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) => {
+            if (method === "thread/read") {
+              return Effect.succeed({ readState });
+            }
+            if (method === "thread/turns/list") {
+              return Effect.succeed({
+                data: [{ id: latest, status: "completed", items: [], itemsView: "notLoaded" }],
+              });
+            }
+            if (method === "thread/readState/update" && conflict) {
+              conflict = false;
+              return Effect.fail(codexRpcError(method, -32600, "readStateConflict"));
+            }
+            return fallback();
+          },
+        },
+      });
+      const providerThread = thread.currentProviderThread();
+      const providerTurn = makeSourceTurn({
+        providerThreadId: providerThread.id,
+        id: "turn",
+        nativeId: viewed,
+        ordinal: 1,
+        now: yield* DateTime.now,
+      });
+      const markRead = harness.session.markThreadRead!({ providerThread, providerTurn });
+      const receipts = () =>
+        controller
+          .requests()
+          .filter((r) => r.method === "thread/readState/update")
+          .map((r) => r.params);
+      yield* markRead;
+      assert.deepEqual(receipts(), [
+        {
+          threadId: nativeThreadId(),
+          expectedRevision: readState.revision,
+          operation: { type: "read" },
+        },
+      ]);
+      latest = "unseen";
+      yield* markRead;
+      assert.lengthOf(receipts(), 1);
+      latest = viewed;
+      conflict = true;
+      yield* markRead;
+      assert.lengthOf(receipts(), 2);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("keeps the shared Windows job alive only while a thread's shell worker remains", () =>
     Effect.gen(function* () {
       const workers = yield* Ref.make<ReadonlyArray<string>>([]);

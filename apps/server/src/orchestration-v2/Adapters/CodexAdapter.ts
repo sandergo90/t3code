@@ -1366,6 +1366,16 @@ export const resolveCodexForkBoundary = Effect.fn("CodexAdapter.resolveForkBound
   return { lastTurnId: nativeTurnId, rollbackTurnCount: 0 };
 });
 
+// The experimental receipt is absent on older app-servers. Leave explicit unread marks alone.
+const hasUnreadCodexResult = Schema.is(
+  Schema.Struct({
+    readState: Schema.Struct({
+      revision: Schema.String,
+      firstUnread: Schema.Struct({ type: Schema.Literal("turn"), turnId: Schema.String }),
+    }),
+  }),
+);
+
 /** Generated thread/read schemas omit historyMode; probe through the raw request channel. */
 const CodexThreadHistoryMetadata = Schema.Struct({
   thread: Schema.Struct({
@@ -10134,6 +10144,36 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               ),
+          ),
+          markThreadRead: Effect.fn("CodexAdapter.markThreadRead")(
+            function* ({ providerThread, providerTurn }) {
+              const threadId = providerThread.nativeThreadRef?.nativeId;
+              const turnId = providerTurn.nativeTurnRef?.nativeId;
+              if (threadId == null || turnId == null) return;
+              const response = yield* client.raw.request("thread/read", {
+                threadId,
+                includeTurns: false,
+              });
+              if (!hasUnreadCodexResult(response)) return;
+              // firstUnread can precede the viewed turn. Check the head after obtaining the
+              // revision so a later result either fails this check or conflicts with the write.
+              const {
+                data: [latest],
+              } = yield* client.request("thread/turns/list", {
+                threadId,
+                limit: 1,
+                sortDirection: "desc",
+                itemsView: "notLoaded",
+              });
+              if (latest?.id !== turnId || latest.status !== "completed") return;
+              yield* client.raw.request("thread/readState/update", {
+                threadId,
+                expectedRevision: response.readState.revision,
+                operation: { type: "read" },
+              });
+            },
+            Effect.timeout("10 seconds"),
+            Effect.ignore(),
           ),
           applyThreadTitle: Effect.fn("CodexAdapter.applyThreadTitle")(function* ({
             providerThread,
