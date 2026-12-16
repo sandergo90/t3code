@@ -1,10 +1,11 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
 import type { VisitThreadInput } from "../operations/commands.ts";
+import { claimThreadOpen } from "./threadSearch.ts";
 import {
   createThreadVisitTracker,
   VISIT_DISPATCH_THROTTLE_MS,
@@ -19,7 +20,7 @@ interface Shell {
   readonly updatedAt: string;
   readonly lastVisitedAt?: string | null;
   readonly opens?: { readonly openedAt: number } | null;
-  readonly latestRun: { readonly completedAt: string | null } | null;
+  readonly latestRun: { readonly runId?: RunId; readonly completedAt: string | null } | null;
   readonly wokeAt?: string | null;
 }
 
@@ -28,7 +29,11 @@ function at(seconds: number) {
 }
 
 // claimThreadOpen dedupes per thread in module state, so each test opens its own thread.
-function setup(threadName: string, initial: Omit<Shell, "environmentId" | "id"> | null) {
+function setup(
+  threadName: string,
+  initial: Omit<Shell, "environmentId" | "id"> | null,
+  viewingAtom?: Atom.Writable<boolean>,
+) {
   vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
   const threadId = ThreadId.make(threadName);
   const ref = { environmentId, threadId };
@@ -43,6 +48,7 @@ function setup(threadName: string, initial: Omit<Shell, "environmentId" | "id"> 
   const attempts: Array<VisitThreadInput> = [];
   const sessionGenerationAtom = Atom.make(1);
   const tracker = createThreadVisitTracker({
+    ...(viewingAtom ? { viewingAtom } : {}),
     threadShellAtom: () => shellAtom,
     sessionGenerationAtom: () => sessionGenerationAtom,
     visit: {
@@ -73,6 +79,7 @@ function setup(threadName: string, initial: Omit<Shell, "environmentId" | "id"> 
     },
     reconnect: () => registry.set(sessionGenerationAtom, registry.get(sessionGenerationAtom) + 1),
     mount: () => registry.mount(tracker(ref)),
+    setViewing: (viewing: boolean) => viewingAtom && registry.set(viewingAtom, viewing),
     setOnline: (value: boolean) => {
       online = value;
     },
@@ -110,14 +117,50 @@ it("records the open once, then throttles streaming visits", () => {
 });
 
 it("sends an unseen completion without waiting for the throttle", () => {
-  using t = setup("thread-completion", {
-    updatedAt: at(10),
-    lastVisitedAt: at(0),
-    latestRun: null,
-  });
+  using t = setup(
+    "thread-completion",
+    {
+      updatedAt: at(10),
+      lastVisitedAt: at(0),
+      latestRun: null,
+    },
+    Atom.make(true),
+  );
   t.mount();
-  t.update({ updatedAt: at(20), latestRun: { completedAt: at(20) } });
-  expect(t.visits.slice(1)).toEqual([{ threadId: t.ref.threadId, visitedAt: at(20) }]);
+  const runId = RunId.make("finished");
+  t.update({ updatedAt: at(20), latestRun: { runId, completedAt: at(20) } });
+  expect(t.visits.slice(1)).toEqual([
+    { threadId: t.ref.threadId, visitedAt: at(20), viewedRunId: runId },
+  ]);
+});
+
+it("acknowledges a completed reply when search already recorded the open", () => {
+  const runId = RunId.make("from-search");
+  using t = setup(
+    "thread-from-search",
+    {
+      updatedAt: at(20),
+      lastVisitedAt: at(20),
+      latestRun: { runId, completedAt: at(20) },
+    },
+    Atom.make(false),
+  );
+  claimThreadOpen(environmentId, t.ref.threadId, Date.UTC(2026, 0, 1));
+  t.mount();
+  expect(t.visits).toEqual([]);
+  t.setViewing(true);
+  t.update({ lastVisitedAt: at(20) });
+  expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(20), viewedRunId: runId }]);
+  t.setViewing(false);
+  const next = RunId.make("read-on-another-device");
+  t.update({
+    updatedAt: at(30),
+    lastVisitedAt: at(30),
+    latestRun: { runId: next, completedAt: at(30) },
+  });
+  expect(t.visits).toHaveLength(1);
+  t.setViewing(true);
+  expect(t.visits.at(-1)?.viewedRunId).toBe(next);
 });
 
 it("keeps a mark-unread on the open thread until new activity lands", () => {
@@ -213,7 +256,10 @@ it("coalesces streaming updates to at least 60s while clearing unseen completion
 
   // An unseen completion still clears immediately right after a throttled visit.
   vi.advanceTimersByTime(2_000);
-  t.update({ updatedAt: at(52), latestRun: { completedAt: at(52) } });
+  t.update({
+    updatedAt: at(52),
+    latestRun: { runId: RunId.make("unconfirmed-view"), completedAt: at(52) },
+  });
   expect(t.visits.slice(2)).toEqual([{ threadId: t.ref.threadId, visitedAt: at(52) }]);
 });
 

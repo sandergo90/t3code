@@ -907,16 +907,59 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const markProviderThreadRead = Effect.fn("ThreadManagementService.markProviderThreadRead")(
+    function* (threadId: ThreadId, viewedRunId: RunId, visitedAt: string) {
+      const {
+        runs: [run],
+      } = yield* orchestrator.getThreadRecords(threadId, ["runs"], { runIds: [viewedRunId] });
+      if (
+        run?.status !== "completed" ||
+        run.completedAt === null ||
+        DateTime.isGreaterThan(run.completedAt, DateTime.makeUnsafe(visitedAt)) ||
+        run.providerThreadId === null ||
+        run.activeAttemptId === null
+      )
+        return;
+      const {
+        thread,
+        providerThreads: [providerThread],
+        providerTurns: [providerTurn],
+      } = yield* orchestrator.getThreadRecords(threadId, ["providerThreads", "providerTurns"], {
+        providerThreadIds: [run.providerThreadId],
+        providerTurnThreadIds: [run.providerThreadId],
+        providerTurnAttemptId: run.activeAttemptId,
+        latestProviderTurnOnly: true,
+      });
+      if (
+        thread.activeProviderThreadId !== run.providerThreadId ||
+        providerThread?.appThreadId !== threadId ||
+        providerThread.providerSessionId === null ||
+        providerTurn?.status !== "completed"
+      )
+        return;
+      const session = yield* sessions.get(providerThread.providerSessionId, { touch: false });
+      if (Option.isSome(session) && session.value.markThreadRead) {
+        yield* session.value.markThreadRead({ providerThread, providerTurn });
+      }
+    },
+  );
+
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
     );
-    if (!observe || command.type !== "thread.visit" || !command.opened) return result;
+    if (command.type !== "thread.visit") return result;
     return result.pipe(
-      Effect.map((response) => {
-        if (!response.replayed) observe("open", command.threadId);
-        return response;
+      Effect.tap((response) => {
+        if (response.replayed) return Effect.void;
+        if (command.opened) observe?.("open", command.threadId);
+        if (command.viewedRunId === undefined) return Effect.void;
+        return markProviderThreadRead(
+          command.threadId,
+          command.viewedRunId,
+          command.visitedAt,
+        ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope));
       }),
     );
   };

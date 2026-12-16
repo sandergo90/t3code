@@ -1,5 +1,5 @@
 // oxlint-disable effecttsgo/global-timers, effecttsgo/global-date -- The tracker runs in atom subscriptions, outside an Effect runtime.
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, RunId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { parseThreadKey, threadKey } from "./entities.ts";
@@ -23,7 +23,7 @@ interface VisitedShell {
   readonly updatedAt: string;
   readonly lastVisitedAt?: string | null | undefined;
   readonly opens?: { readonly openedAt: number } | null | undefined;
-  readonly latestRun: { readonly completedAt: string | null } | null;
+  readonly latestRun: { readonly runId?: RunId; readonly completedAt: string | null } | null;
   /**
    * When a wake the user is looking at took effect. Any wake newer than
    * `lastVisitedAt` bypasses the streaming throttle (and advances the watermark
@@ -48,6 +48,7 @@ export interface ThreadVisitTrackerOptions {
   /**
    * Whether the user can see the thread right now. While false, nothing is
    * recorded; the open and the watermark catch up when it turns true.
+   * Without a visibility signal, visits update T3 only. Hidden screens can stay mounted.
    */
   readonly viewingAtom?: Atom.Atom<boolean>;
 }
@@ -71,6 +72,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
       // lands. It also keeps a mark-unread on the open thread sticky, since the
       // rewind leaves updatedAt untouched.
       let lastDispatchedUpdatedAt: string | null = null;
+      let lastViewedRunId: RunId | undefined;
       let lastAcceptedUpdatedAt: string | null = null;
       let retryPending = false;
       let pendingOpenConfirmation: {
@@ -137,6 +139,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
         visitedAt: string,
         opened: boolean,
         requestVisitedAt = visitedAt,
+        viewedRunId?: RunId,
       ) => {
         clearTimer();
         retryPending = false;
@@ -147,6 +150,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           ((lastAcceptedUpdatedAt !== null && Date.parse(lastAcceptedUpdatedAt) >= visitedAtMs) ||
             (shell.lastVisitedAt != null && Date.parse(shell.lastVisitedAt) >= visitedAtMs));
         const openedAtBefore = shell.opens?.openedAt ?? null;
+        if (viewedRunId !== undefined) lastViewedRunId = viewedRunId;
         lastDispatchedUpdatedAt = visitedAt;
         lastDispatchAt = Date.now();
         lastDispatchGeneration = registry.get(sessionGenerationAtom);
@@ -158,6 +162,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
             input: {
               threadId: shell.id,
               visitedAt: requestVisitedAt,
+              ...(viewedRunId !== undefined ? { viewedRunId } : {}),
               ...(opened ? { opened: true } : {}),
             },
           },
@@ -240,9 +245,16 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           );
           return;
         }
-        // The open rides on the first visit the server hears, however late
-        // the shell arrives, so it still counts toward search ranking.
-        if (openPending) {
+        // Search or another client can advance the watermark before this view sees the result.
+        const run = options.viewingAtom ? shell.latestRun : null;
+        const viewedRunId =
+          run?.completedAt != null &&
+          Date.parse(run.completedAt) <= updatedAtMs &&
+          (run.runId !== lastViewedRunId || retryPending)
+            ? run.runId
+            : undefined;
+        if (openPending || viewedRunId !== undefined) {
+          const opened = openPending;
           openPending = false;
           pendingOpenConfirmation = null;
           const acceptedWatermark =
@@ -253,10 +265,11 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           dispatch(
             shell,
             acceptedWatermark ?? visitedAt,
-            true,
+            opened,
             acceptedWatermark !== null && shell.lastVisitedAt != null
               ? shell.lastVisitedAt
               : visitedAt,
+            viewedRunId,
           );
           return;
         }

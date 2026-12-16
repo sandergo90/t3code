@@ -3691,6 +3691,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     visitedAt: IsoDateTime,
+    // Only the visible conversation can acknowledge a provider result. Other visits also advance the watermark.
+    viewedRunId: Schema.optional(RunId),
     // The user opened the thread, as opposed to new activity on an open one.
     // Older servers ignore both fields and only move the read watermark.
     opened: Schema.optional(Schema.Boolean),
