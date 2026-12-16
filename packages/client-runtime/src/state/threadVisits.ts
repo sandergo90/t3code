@@ -61,7 +61,7 @@ export interface ThreadVisitTrackerOptions {
 export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
   const family = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
-    return Atom.make((get) => {
+    const tracker: Atom.Atom<void> = Atom.make((get) => {
       const registry = get.registry;
       // Showing the thread is the open, whether or not its shell has arrived;
       // the shell only decides when the server hears about it.
@@ -74,7 +74,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
       let lastDispatchedUpdatedAt: string | null = null;
       let lastViewedRunId: RunId | undefined;
       let lastAcceptedUpdatedAt: string | null = null;
-      let retryPending = false;
+      let retryPending: false | "visit" | "receipt" = false;
       let pendingOpenConfirmation: {
         readonly openedAtBefore: number | null;
         readonly alreadySeenBefore: boolean;
@@ -180,7 +180,12 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           const watermarkConfirmed =
             lastAcceptedUpdatedAt !== null && Date.parse(lastAcceptedUpdatedAt) >= visitedAtMs;
           // Keep acceptance across a subsequent mark-unread, even if the ack was lost.
-          if (openConfirmed && watermarkConfirmed) return;
+          if (
+            openConfirmed &&
+            watermarkConfirmed &&
+            (viewedRunId === undefined || markedUnread(currentShell))
+          )
+            return;
           if (opened && openAdvanced(currentShell, openedAtBefore) && markedUnread(currentShell))
             return;
           if (lastDispatchedUpdatedAt !== visitedAt) return;
@@ -188,14 +193,16 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
             openPending = true;
             pendingOpenConfirmation = baseline;
           }
-          retryPending = true;
+          retryPending = viewedRunId === undefined ? "visit" : "receipt";
           onShell(currentShell);
         });
       };
 
-      const onShell = (shell: VisitedShell | null) => {
+      const onShell = (shell: VisitedShell | null, mounting = false) => {
         clearTimer();
         if (shell === null) return;
+        // Atom cleanup is deferred. Focus can return after the view has unmounted.
+        if (!mounting && registry.getNodes().get(tracker)?.canBeRemoved) return;
         if (options.viewingAtom && !registry.get(options.viewingAtom)) return;
 
         const shellUpdatedAtMs = Date.parse(shell.updatedAt);
@@ -219,7 +226,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
           if (markedUnread(shell)) retryPending = false;
         }
         if (
-          retryPending &&
+          retryPending === "visit" &&
           lastAcceptedUpdatedAt !== null &&
           lastDispatchedUpdatedAt !== null &&
           Date.parse(lastAcceptedUpdatedAt) >= Date.parse(lastDispatchedUpdatedAt)
@@ -250,7 +257,7 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
         const viewedRunId =
           run?.completedAt != null &&
           Date.parse(run.completedAt) <= updatedAtMs &&
-          (run.runId !== lastViewedRunId || retryPending)
+          (run.runId !== lastViewedRunId || retryPending === "receipt")
             ? run.runId
             : undefined;
         if (openPending || viewedRunId !== undefined) {
@@ -318,15 +325,14 @@ export function createThreadVisitTracker(options: ThreadVisitTrackerOptions) {
 
       // `subscribe`, not `get`: a rebuild would reset the open and throttle
       // state on every streaming tick.
-      get.subscribe(options.threadShellAtom(ref), onShell, { immediate: true });
-      get.subscribe(sessionGenerationAtom, () =>
-        onShell(registry.get(options.threadShellAtom(ref))),
-      );
-      if (options.viewingAtom)
-        get.subscribe(options.viewingAtom, () =>
-          onShell(registry.get(options.threadShellAtom(ref))),
-        );
+      const shellAtom = options.threadShellAtom(ref);
+      const refresh = () => onShell(registry.get(shellAtom));
+      get.subscribe(shellAtom, onShell);
+      get.subscribe(sessionGenerationAtom, refresh);
+      if (options.viewingAtom) get.subscribe(options.viewingAtom, refresh);
+      onShell(registry.get(shellAtom), true);
     }).pipe(Atom.withLabel(`thread-visit-tracker:${key}`));
+    return tracker;
   });
   return (ref: ScopedThreadRef | null) => (ref === null ? IDLE_TRACKER : family(threadKey(ref)));
 }

@@ -134,7 +134,7 @@ it("sends an unseen completion without waiting for the throttle", () => {
   ]);
 });
 
-it("acknowledges a completed reply when search already recorded the open", () => {
+it("retries a visible reply after reconnect even when search already recorded the open", async () => {
   const runId = RunId.make("from-search");
   using t = setup(
     "thread-from-search",
@@ -146,9 +146,14 @@ it("acknowledges a completed reply when search already recorded the open", () =>
     Atom.make(false),
   );
   claimThreadOpen(environmentId, t.ref.threadId, Date.UTC(2026, 0, 1));
-  t.mount();
+  const unmount = t.mount();
   expect(t.visits).toEqual([]);
+  t.setOnline(false);
   t.setViewing(true);
+  await vi.advanceTimersByTimeAsync(0);
+  t.setOnline(true);
+  t.reconnect();
+  await vi.advanceTimersByTimeAsync(VISIT_RETRY_THROTTLE_MS);
   t.update({ lastVisitedAt: at(20) });
   expect(t.visits).toEqual([{ threadId: t.ref.threadId, visitedAt: at(20), viewedRunId: runId }]);
   t.setViewing(false);
@@ -161,6 +166,11 @@ it("acknowledges a completed reply when search already recorded the open", () =>
   expect(t.visits).toHaveLength(1);
   t.setViewing(true);
   expect(t.visits.at(-1)?.viewedRunId).toBe(next);
+  t.setViewing(false);
+  t.update({ updatedAt: at(40), latestRun: { runId: RunId.make("hidden"), completedAt: at(40) } });
+  unmount();
+  t.setViewing(true);
+  expect(t.visits).toHaveLength(2);
 });
 
 it("keeps a mark-unread on the open thread until new activity lands", () => {
